@@ -78,7 +78,7 @@ static void checkClassic() {
         unlink(path.c_str());
         assert(actual==format || (actual==".fb2" && format==".fb2.zip"));
         classic.fb2.clear();
-        classic.epub="/b/861051/epub/opds";
+        classic.epub="/b/170124/epub/opds"; // После бала
     }
     assert(rmdir(tmp)==0);
 }
