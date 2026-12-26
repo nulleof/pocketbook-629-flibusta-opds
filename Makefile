@@ -30,13 +30,17 @@ build/https/.ready: tools/build-https.sh
 $(OUT)/BookFinder.app: $(wildcard src/*.cpp src/*.hpp) $(ARMZIP) Makefile build/https/.ready
 	mkdir -p $(@D)
 	$(CROSS)g++ $(ARM) src/*.cpp $(ARMZIP) $(LINK) -linkview $(ARMLIBS) -s -o $@
-CORE = $(filter-out src/main.cpp,$(wildcard src/*.cpp))
+CORE = $(filter-out src/main.cpp src/indexer.cpp,$(wildcard src/*.cpp))
 build/tests: tests/test.cpp $(CORE) $(wildcard src/*.hpp) $(HOSTZIP) Makefile
 	$(CXX) $(WARN) -I/usr/include/libxml2 $< $(CORE) $(HOSTZIP) $(LIBS) -o $@
 .PHONY: test
-test: build/tests
+build/test-scanner: tests/indexer.cpp src/indexer.cpp src/indexer.hpp
+	mkdir -p $(@D)
+	$(CXX) $(WARN) -DINDEXER_TEST tests/indexer.cpp src/indexer.cpp -o $@
+test: build/tests build/test-scanner
 	$(MUTE) python3 tests/fixtures.py
 	$(MUTE) ./build/tests
+	$(MUTE) timeout 8 ./build/test-scanner --check
 .PHONY: live
 live: test
 	$(MUTE) ./build/tests --live

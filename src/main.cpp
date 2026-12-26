@@ -1,13 +1,15 @@
 #include "catalog.hpp"
+#include "indexer.hpp"
 #include <algorithm>
 #include <chrono>
 #include <functional>
 #include <map>
-#include <spawn.h>
-#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <inkview.h>
+
+// This optional SDK symbol is not available on all PocketBook firmwares.
+#pragma weak PanelHeightFBOffset
 
 namespace {
 using namespace opds;
@@ -39,6 +41,7 @@ string input;
 enum class Layout { Russian, Latin, Symbols };
 Layout layout=Layout::Russian;
 bool visible=true;
+bool pendingScan=false;
 bool byAuthor=false;
 int width,height,margin,bar,rows;
 size_t offset=0;
@@ -63,11 +66,13 @@ int lastSecond=-1, lastStep=-1;
 void draw();
 void showProgress(bool full);
 void back();
-void readBook();
 void poll();
 void start(Task task,Search query={});
 void home() {
     history.clear();
+    book={};
+    input.clear();
+    saved.clear();
     errorText.clear();
     retry={};
     view=View::Home;
@@ -80,16 +85,10 @@ void keyboard(bool author) {
     view=View::Input;
     draw();
 }
-void refreshLibrary() {
-    // BookReady and BookPreparing claim the book for the calling task.
-    // Only the system reader should own it. Ask the normal scanner to index it.
-    static pid_t scanner=0;
-    if(scanner>0 && waitpid(scanner,nullptr,WNOHANG)==0) return;
-    for(const char* app:{"/ebrmain/bin/scanner.app","/ebrmain/cramfs/bin/scanner.app"}) {
-        if(access(app,X_OK)) continue;
-        char* argv[]={const_cast<char*>(app),nullptr};
-        if(!posix_spawn(&scanner,app,nullptr,nullptr,argv,environ)) break;
-    }
+void flushDownloads() {
+    // scanner.app can take the screen and input focus. Start it only after
+    // BookFinder has left the foreground, including for late downloads.
+    if(!visible && pendingScan && indexer::request()) pendingScan=false;
 }
 void runJob() {
     try {
@@ -142,8 +141,9 @@ void poll() {
         retry=[](){start(job.task,std::move(job.query));};
     } else if(job.task==Task::Download) {
         saved=job.path;
-        refreshLibrary();
+        pendingScan=true;
         view=View::Saved;
+        if(!visible) flushDownloads();
     } else {
         if(job.task==Task::More) {
             List& list=history.back();
@@ -371,35 +371,6 @@ void drawList() {
     if(nextPage) button(2*margin+w,y,w,bar,"Ещё",nextPage);
     footer("Новый поиск",home,false);
 }
-void openFailed() {
-    errorText="Читалка не открылась. Книга сохранена в папке Books. Её можно открыть из библиотеки.";
-    retry=readBook;
-    draw();
-}
-void readBook() {
-    errorText.clear();
-    retry={};
-    ClearTimer(openFailed);
-    if(saved.empty() || access(saved.c_str(),R_OK)) {
-        saved.clear();
-        view=View::Details;
-        errorText="Файл книги не найден. Скачайте его ещё раз.";
-        retry=[](){start(Task::Download);};
-        draw();
-        return;
-    }
-    int task=-1,subtask=-1;
-    FindTaskByBook(saved.c_str(),&task,&subtask);
-    if(task>=0 && task==GetCurrentTask()) {
-        errorText="Перезагрузите PocketBook, чтобы закрыть старое приложение. Затем откройте книгу в библиотеке.";
-        retry={};
-        draw();
-        return;
-    }
-    // Cancel this hint when the reader takes focus or the user navigates away.
-    SetHardTimer("bookfinder-open",openFailed,8000);
-    if(OpenBook(saved.c_str(),"r",0)<0) openFailed();
-}
 void drawDetails() {
     int y=margin;
     const int w=width-2*margin;
@@ -423,7 +394,10 @@ void drawDetails() {
     }
     if(prevPage) button(margin,bottom+6,(w-margin)/2,bar,"Ранее",prevPage);
     if(nextPage) button(margin+(w+margin)/2,bottom+6,(w-margin)/2,bar,"Читать ещё",nextPage);
-    if(!saved.empty()) footer("Читать сейчас",readBook);
+    if(!saved.empty()) {
+        footer("",{});
+        text(margin+unit(230),height-margin-bar,w-unit(230),bar,"Уже скачана",31,true);
+    }
     else if(book.fb2.empty() && book.epub.empty()) {
         footer("",{});
         text(margin+unit(230),height-margin-bar,w-unit(230),bar,"Нет версии FB2 или EPUB",26);
@@ -431,7 +405,6 @@ void drawDetails() {
 }
 void draw() {
     if(!visible) return;
-    ClearTimer(openFailed);
     targets.clear();
     prevPage={};nextPage={};
     ClearScreen();
@@ -457,11 +430,13 @@ void draw() {
     else if(view==View::List) drawList();
     else if(view==View::Details) drawDetails();
     else {
-        center(height/7,bar,"Книга скачана",46,true);
-        center(height/4,height/5,book.title,36,true);
-        center(height*45/100,bar,book.subtitle,29);
-        wide(height-2*bar-2*margin,"Читать сейчас",readBook,true);
-        wide(height-bar-margin,"Найти ещё книги",back);
+        center(height/10,bar,"Книга скачана",46,true);
+        center(height/4,height/6,book.title,36,true);
+        center(height*42/100,bar,book.subtitle,29);
+        center(height*53/100,height/9,"Откройте книгу в библиотеке PocketBook",27);
+        const bool fromAuthor=history.size()>1 && history[history.size()-2].query.authors;
+        wide(height*67/100,fromAuthor?"Назад к книгам автора":"Назад к результатам",back,true);
+        wide(height*67/100+bar+unit(20),"На главный экран",home);
     }
     FullUpdate();
 }
@@ -469,25 +444,42 @@ void measure() {
     width=ScreenWidth();
     height=ScreenHeight();
     int panel=PanelHeight();
+    if(PanelHeightFBOffset) panel=std::max(panel,PanelHeightFBOffset());
     if(panel>0 && panel<=height/4) height-=panel;
     margin=unit(32);
     bar=unit(90);
+}
+void restoreScreen() {
+    if(!visible) return;
+    SetPanelType(PANEL_DISABLED);
+    if(GetOrientation()!=0) SetOrientation(0);
+    measure();
+    draw();
 }
 int event(int type,int a,int b) {
     if(type==EVT_INIT) {
         SetPanelType(PANEL_DISABLED);
         SetOrientation(0);
         measure();
-    } else if(type==EVT_SHOW || type==EVT_FOREGROUND) {
+    } else if(type==EVT_SHOW || type==EVT_FOREGROUND || type==EVT_ACTIVATE) {
+        const bool resumed=!visible || type==EVT_FOREGROUND;
         visible=true;
-        SetPanelType(PANEL_DISABLED);
-        measure();
+        restoreScreen();
+        if(resumed) {
+            // Some 6.11 builds restore the previous task's panel after SHOW.
+            ClearTimer(restoreScreen);
+            SetHardTimer("bookfinder-resume",restoreScreen,350);
+        }
+    } else if(type==EVT_ORIENTATION) {
+        restoreScreen();
+    } else if(type==EVT_REPAINT) {
         draw();
     } else if(type==EVT_HIDE || type==EVT_BACKGROUND) {
         visible=false;
-        ClearTimer(openFailed);
-    }
-    else if(type==EVT_POINTERUP) {
+        ClearTimer(restoreScreen);
+        if(type==EVT_BACKGROUND) flushDownloads();
+    } else if(type==EVT_POINTERUP) {
+        if(!visible) return 0;
         for(auto& t:targets) {
             if(a>=t.x && b>=t.y && a<t.x+t.w && b<t.y+t.h) {
                 Action action=t.action;
@@ -502,16 +494,21 @@ int event(int type,int a,int b) {
         else if(a==IV_KEY_NEXT || a==IV_KEY_RIGHT || a==IV_KEY_NEXT2) doKey=nextPage;
         if(doKey) {doKey();return 1;}
     } else if(type==EVT_EXIT) {
-        ClearTimer(openFailed);
+        visible=false;
+        ClearTimer(restoreScreen);
         ClearTimer(poll);
         job.progress.cancel=true;
         if(job.worker.joinable()) job.worker.join();
+        if(job.active && job.task==Task::Download && job.done && job.problem.empty())
+            pendingScan=true;
+        flushDownloads();
         for(auto& f:fonts) if(f.second) CloseFont(f.second);
     } else return 0;
     return 1;
 }
 }
-int main() {
+int main(int argc,char** argv) {
+    if(argc==2 && opds::string(argv[1])=="--index-books") return indexer::run();
     opds::initNetwork();
     InkViewMain(event);
     return 0;

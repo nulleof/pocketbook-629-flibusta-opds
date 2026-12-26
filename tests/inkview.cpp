@@ -1,5 +1,6 @@
 // Simulate button taps using the genuine ARM header, without network or a device.
 #include "catalog.hpp"
+#include "indexer.hpp"
 #include <cassert>
 #include <cstring>
 #include <fstream>
@@ -12,8 +13,8 @@ struct Label {string text;int x,y;};
 std::vector<Label> screen;
 iv_handler handler;
 iv_timerproc timer;
-bool opened=false,offline=false,disabled=false,stale=true,readerFails=false;
-int panel=0;
+bool offline=false,disabled=false;
+int panel=0,fbOffset=0,orientation=0,scans=0;
 std::atomic<bool> sawBytes{false},sawPercent{false};
 int requests=0;
 void pump() {
@@ -36,6 +37,15 @@ void tap(string label) {
     for(auto line:screen) std::cerr<<line.text<<std::endl;
     abort();
 }
+bool has(const string& label) {
+    for(auto& line:screen) if(line.text==label) return true;
+    return false;
+}
+}
+
+namespace indexer {
+bool request(){++scans;return true;}
+int run(){abort();}
 }
 
 namespace opds {
@@ -69,41 +79,54 @@ void InkViewMain(iv_handler cb) {
     handler=cb;
     const char* file="build/ui-books/Книга 6 [1].fb2.zip";
     unlink(file);
+    for(int i:{1,7,8}) unlink(("build/ui-books/Книга "+std::to_string(i)+" [1].fb2.zip").c_str());
     handler(EVT_INIT,0,0);
     handler(EVT_SHOW,0,0);
     assert(disabled);
     panel=80;
     handler(EVT_FOREGROUND,0,0);
+    pump();
     tap("Найти по автору");
     for(auto key:{"ё","Стереть","л","е","в","Пробел","т","о","л","с","т","о","й"}) tap(key);
     assert(screen.back().text=="лев толстой|");
     tap("Найти");
     tap("Толстой Лев Николаевич");
     tap("Ещё");
+    const string first=screen.at(2).text;
     tap("Книга 6");
     tap("Скачать книгу");
     assert(sawBytes && sawPercent);
-    tap("Читать сейчас");
-    assert(!opened);
-    tap("Назад");
-    stale=false;
-    readerFails=true;
-    tap("Читать сейчас");
-    assert(!opened);
-    readerFails=false;
-    tap("Повторить");
-    assert(opened);
-    handler(EVT_BACKGROUND,0,0);
-    handler(EVT_FOREGROUND,0,0);
+    assert(!has("Читать сейчас") && scans==0);
     int before=requests;
-    tap("Найти ещё книги");
+    tap("Назад к книгам автора");
+    assert(has("Книга 6") && !has("Книга 1") && screen.at(2).text==first);
     tap("Книга 6");
-    tap("Читать сейчас");
-    assert(requests==before);
+    assert(has("Уже скачана") && !has("Читать сейчас"));
     tap("Назад");
-    tap("Предыдущие");
-    tap("Новый поиск");
+    assert(requests==before && scans==0);
+    tap("Книга 7");
+    tap("Скачать книгу");
+    assert(scans==0);
+    handler(EVT_BACKGROUND,0,0);
+    assert(scans==1);
+    disabled=false;
     panel=0;
+    orientation=1;
+    handler(EVT_FOREGROUND,0,0);
+    // Simulate firmware restoring the previous panel after EVT_FOREGROUND.
+    disabled=false;
+    fbOffset=96;
+    pump();
+    assert(disabled && orientation==0);
+    tap("Назад к книгам автора");
+    assert(has("Книга 7") && !has("Книга 1"));
+    tap("Книга 8");
+    tap("Скачать книгу");
+    handler(EVT_REPAINT,0,0);
+    assert(has("Назад к книгам автора") && has("На главный экран"));
+    tap("На главный экран");
+    assert(has("Найти по автору") && has("Найти по названию") && scans==1);
+    fbOffset=0;
     handler(EVT_SHOW,0,0);
     offline=true;
     tap("Найти по названию");
@@ -113,7 +136,11 @@ void InkViewMain(iv_handler cb) {
     offline=false;
     tap("Повторить");
     tap("Книга 1");
-    tap("Назад");
+    tap("Скачать книгу");
+    assert(!has("Назад к книгам автора"));
+    before=requests;
+    tap("Назад к результатам");
+    assert(requests==before && has("Книга 1"));
     tap("Назад");
     tap("Очистить");
     tap("Назад");
@@ -122,12 +149,16 @@ void InkViewMain(iv_handler cb) {
     tap("Найти");
     tap("Новый поиск");
     handler(EVT_EXIT,0,0);
+    assert(scans==2);
     unlink(file);
+    for(int i:{1,7,8}) unlink(("build/ui-books/Книга "+std::to_string(i)+" [1].fb2.zip").c_str());
     std::cout<<"ARM UI interaction OK\n";
 }
-void SetOrientation(int) {}
+void SetOrientation(int n) {orientation=n;}
+int GetOrientation(){return orientation;}
 void SetPanelType(int type){disabled=type==PANEL_DISABLED;}
 int PanelHeight(){return panel;}
+int PanelHeightFBOffset(){return fbOffset;}
 int StringWidth(const char* s){return strlen(s)*15;}
 int ScreenWidth(){return 758;}
 int ScreenHeight(){return 1024;}
@@ -135,7 +166,7 @@ void ClearScreen(){screen.clear();}
 void CloseApp(){}
 void FullUpdate(){}
 void bounds(int x,int y,int w,int h) {
-    assert(disabled && x>=0 && y>=0 && w>0 && h>0 && x+w<=758 && y+h<=1024-panel);
+    assert(disabled && x>=0 && y>=0 && w>0 && h>0 && x+w<=758 && y+h<=1024-std::max(panel,fbOffset));
 }
 void PartialUpdateBW(int x,int y,int w,int h){bounds(x,y,w,h);}
 void FillArea(int x,int y,int w,int h,int){bounds(x,y,w,h);}
@@ -155,16 +186,3 @@ char* DrawTextRect(int x,int y,int w,int h,const char* s,int) {
 }
 int QueryNetwork(){return NET_CONNECTED;}
 int NetConnect(const char*){return 0;}
-int GetCurrentTask(){return 5;}
-int FindTaskByBook(const char*,int* task,int*) {
-    if(stale) *task=5;
-    return stale?1:0;
-}
-int OpenBook(const char* file,const char* params,int){
-    assert(params && string(params)=="r");
-    if(readerFails) return -1;
-    opened=access(file,F_OK)==0;
-    handler(EVT_BACKGROUND,0,0);
-    handler(EVT_FOREGROUND,0,0);
-    return 0;
-}
