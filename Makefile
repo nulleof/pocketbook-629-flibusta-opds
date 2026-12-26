@@ -12,6 +12,22 @@ app: $(OUT)/BookFinder.app $(OUT)/BookFinder/ca.pem
 $(OUT)/BookFinder/ca.pem: /etc/ssl/certs/ca-certificates.crt
 	mkdir -p $(@D)
 	cp $< $@
-$(OUT)/BookFinder.app: $(wildcard src/*.cpp src/*.hpp)
+ZIP := unzip ioapi
+ARMZIP := $(ZIP:%=build/arm/%.o)
+HOSTZIP := $(ZIP:%=build/host/%.o)
+build/arm/%.o: vendor/minizip/%.c
 	mkdir -p $(@D)
-	$(CROSS)g++ $(ARM) src/*.cpp $(LINK) -linkview $(LIBS) -s -o $@
+	$(CROSS)gcc -Os -c $< -o $@
+build/host/%.o: vendor/minizip/%.c
+	mkdir -p $(@D)
+	$(CC) -O2 -c $< -o $@
+$(OUT)/BookFinder.app: $(wildcard src/*.cpp src/*.hpp) $(ARMZIP) Makefile
+	mkdir -p $(@D)
+	$(CROSS)g++ $(ARM) src/*.cpp $(ARMZIP) $(LINK) -linkview $(LIBS) -s -o $@
+CORE = $(filter-out src/main.cpp,$(wildcard src/*.cpp))
+build/tests: tests/test.cpp $(CORE) $(wildcard src/*.hpp) $(HOSTZIP) Makefile
+	$(CXX) $(WARN) -I/usr/include/libxml2 $< $(CORE) $(HOSTZIP) $(LIBS) -o $@
+.PHONY: test
+test: build/tests
+	$(MUTE) python3 tests/fixtures.py
+	$(MUTE) ./build/tests
