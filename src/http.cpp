@@ -40,8 +40,9 @@ string get(const string& path, Progress& p, FILE* file) {
     curl_easy_setopt(h,CURLOPT_URL,url.c_str());
     curl_easy_setopt(h,CURLOPT_USERAGENT,"PocketBook-OPDS/1.0");
     curl_easy_setopt(h,CURLOPT_NOSIGNAL,1L);
-    curl_easy_setopt(h,CURLOPT_CONNECTTIMEOUT,12L);
-    curl_easy_setopt(h,CURLOPT_TIMEOUT,file?180L:35L);
+    curl_easy_setopt(h,CURLOPT_CONNECTTIMEOUT,15L);
+    curl_easy_setopt(h,CURLOPT_ACCEPT_ENCODING,"");
+    curl_easy_setopt(h,CURLOPT_TIMEOUT,file?180L:(path.find("/alphabet")!=string::npos?15L:35L));
     curl_easy_setopt(h,CURLOPT_LOW_SPEED_LIMIT,64L);
     curl_easy_setopt(h,CURLOPT_LOW_SPEED_TIME,20L);
     curl_easy_setopt(h,CURLOPT_FOLLOWLOCATION,1L);
@@ -51,7 +52,9 @@ string get(const string& path, Progress& p, FILE* file) {
 #else
     curl_easy_setopt(h,CURLOPT_REDIR_PROTOCOLS,long(CURLPROTO_HTTPS));
 #endif
-#ifdef POCKETBOOK
+#ifdef ARM_TEST
+    curl_easy_setopt(h,CURLOPT_CAINFO,"build/applications/BookFinder/ca.pem");
+#elif defined(POCKETBOOK)
     curl_easy_setopt(h,CURLOPT_CAINFO,"/mnt/ext1/applications/BookFinder/ca.pem");
 #endif
     curl_easy_setopt(h,CURLOPT_FAILONERROR,1L);
@@ -64,6 +67,9 @@ string get(const string& path, Progress& p, FILE* file) {
     auto err=curl_easy_perform(h);
     long code=0;
     curl_easy_getinfo(h,CURLINFO_RESPONSE_CODE,&code);
+#if !defined(POCKETBOOK) || defined(ARM_TEST)
+    if(err!=CURLE_OK) fprintf(stderr,"curl: %s (%ld)\n",curl_easy_strerror(err),code);
+#endif
     if (p.cancel) throw Failure("Загрузка отменена.");
     if (err==CURLE_WRITE_ERROR) throw Failure("Не удалось сохранить данные. Проверьте свободное место.");
     if (err==CURLE_PEER_FAILED_VERIFICATION || err==CURLE_SSL_CACERT_BADFILE)

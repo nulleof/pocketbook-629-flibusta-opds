@@ -2,7 +2,8 @@ SDK ?= ../sdk/SDK-B288
 CROSS := env LD_LIBRARY_PATH=$(abspath $(SDK))/usr/lib $(abspath $(SDK))/usr/bin/arm-linux-
 ROOT := $(abspath $(SDK))/usr/arm-obreey-linux-gnueabi/sysroot
 WARN := -Wall -Wextra -std=c++14 -pthread -Isrc -Ivendor/minizip
-ARM := $(WARN) -Os -DPOCKETBOOK -I$(ROOT)/usr/local/include -I$(ROOT)/usr/include/libxml2
+ARM := $(WARN) -Os -DPOCKETBOOK -Ibuild/https/include -I$(ROOT)/usr/local/include -I$(ROOT)/usr/include/libxml2
+ARMLIBS := -Lbuild/https/lib -Wl,--exclude-libs,ALL -lcurl -lssl -lcrypto -ldl -lxml2 -lz
 LINK := -L$(ROOT)/usr/local/lib -Wl,-rpath-link,$(ROOT)/usr/lib -Wl,-rpath-link,$(ROOT)/lib -Wl,-z,noexecstack -static-libstdc++ -static-libgcc
 LIBS := -lcurl -lxml2 -lz
 MUTE := env SDL_AUDIODRIVER=dummy AUDIODEV=null PULSE_SERVER=unix:/dev/null
@@ -21,9 +22,11 @@ build/arm/%.o: vendor/minizip/%.c
 build/host/%.o: vendor/minizip/%.c
 	mkdir -p $(@D)
 	$(CC) -O2 -c $< -o $@
-$(OUT)/BookFinder.app: $(wildcard src/*.cpp src/*.hpp) $(ARMZIP) Makefile
+build/https/.ready: tools/build-https.sh
+	SDK="$(SDK)" bash $<
+$(OUT)/BookFinder.app: $(wildcard src/*.cpp src/*.hpp) $(ARMZIP) Makefile build/https/.ready
 	mkdir -p $(@D)
-	$(CROSS)g++ $(ARM) src/*.cpp $(ARMZIP) $(LINK) -linkview $(LIBS) -s -o $@
+	$(CROSS)g++ $(ARM) src/*.cpp $(ARMZIP) $(LINK) -linkview $(ARMLIBS) -s -o $@
 CORE = $(filter-out src/main.cpp,$(wildcard src/*.cpp))
 build/tests: tests/test.cpp $(CORE) $(wildcard src/*.hpp) $(HOSTZIP) Makefile
 	$(CXX) $(WARN) -I/usr/include/libxml2 $< $(CORE) $(HOSTZIP) $(LIBS) -o $@
@@ -31,3 +34,12 @@ build/tests: tests/test.cpp $(CORE) $(wildcard src/*.hpp) $(HOSTZIP) Makefile
 test: build/tests
 	$(MUTE) python3 tests/fixtures.py
 	$(MUTE) ./build/tests
+.PHONY: live
+live: test
+	$(MUTE) ./build/tests --live
+build/armtest: tests/test.cpp $(CORE) $(wildcard src/*.hpp) $(ARMZIP) Makefile build/https/.ready
+	$(CROSS)g++ $(ARM) -DARM_TEST $< $(CORE) $(ARMZIP) $(LINK) $(ARMLIBS) -o $@
+.PHONY: armtest
+armtest: build/armtest
+	$(MUTE) python3 tests/fixtures.py
+	$(MUTE) qemu-arm -L $(ROOT) ./build/armtest $(ARGS)
