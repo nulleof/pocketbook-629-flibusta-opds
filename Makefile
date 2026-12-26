@@ -10,6 +10,9 @@ MUTE := env SDL_AUDIODRIVER=dummy AUDIODEV=null PULSE_SERVER=unix:/dev/null
 OUT := build/applications
 .PHONY: app
 app: $(OUT)/BookFinder.app $(OUT)/BookFinder/ca.pem
+.PHONY: package
+package: app
+	python3 tools/package.py
 $(OUT)/BookFinder/ca.pem: /etc/ssl/certs/ca-certificates.crt
 	mkdir -p $(@D)
 	cp $< $@
@@ -43,3 +46,9 @@ build/armtest: tests/test.cpp $(CORE) $(wildcard src/*.hpp) $(ARMZIP) Makefile b
 armtest: build/armtest
 	$(MUTE) python3 tests/fixtures.py
 	$(MUTE) qemu-arm -L $(ROOT) ./build/armtest $(ARGS)
+build/uitest: tests/inkview.cpp src/main.cpp src/book.cpp src/catalog.cpp $(wildcard src/*.hpp) $(ARMZIP) Makefile
+	$(CROSS)g++ $(ARM) -DUI_TEST $(filter %.cpp,$^) $(ARMZIP) $(LINK) -lxml2 -lz -o $@
+.PHONY: uitest
+uitest: build/uitest
+	$(MUTE) python3 tests/fixtures.py
+	$(MUTE) qemu-arm -L $(ROOT) ./build/uitest

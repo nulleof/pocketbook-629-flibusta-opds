@@ -44,7 +44,8 @@ string get(const string& path, Progress& p, FILE* file) {
     curl_easy_setopt(h,CURLOPT_ACCEPT_ENCODING,"");
     curl_easy_setopt(h,CURLOPT_TIMEOUT,file?180L:(path.find("/alphabet")!=string::npos?15L:35L));
     curl_easy_setopt(h,CURLOPT_LOW_SPEED_LIMIT,64L);
-    curl_easy_setopt(h,CURLOPT_LOW_SPEED_TIME,20L);
+    // The catalog may generate an EPUB on demand before sending the first byte.
+    curl_easy_setopt(h,CURLOPT_LOW_SPEED_TIME,file?75L:25L);
     curl_easy_setopt(h,CURLOPT_FOLLOWLOCATION,1L);
     curl_easy_setopt(h,CURLOPT_MAXREDIRS,4L);
 #if LIBCURL_VERSION_NUM >= 0x075500
@@ -75,7 +76,8 @@ string get(const string& path, Progress& p, FILE* file) {
     if (err==CURLE_PEER_FAILED_VERIFICATION || err==CURLE_SSL_CACERT_BADFILE)
         throw Failure("Не удалось проверить сертификат. Проверьте дату и время.");
     if (code==404 || code==410) throw Failure("Файл недоступен в каталоге.",true);
-    if (code>=400) throw Failure("Каталог не ответил. Попробуйте позже ("+std::to_string(code)+").");
+    if (code>=400) throw Failure("Каталог не ответил. Попробуйте позже ("+std::to_string(code)+").",
+                                 file && (code==502 || code==503 || code==504));
     if (err!=CURLE_OK || code!=200)
         throw Failure("Нет ответа от каталога. Проверьте Wi-Fi и попробуйте ещё раз.");
     return r.body;

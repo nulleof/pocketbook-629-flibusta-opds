@@ -65,11 +65,31 @@ static void live() {
     assert(!q.rows.empty());
     std::cout<<"Books by author: "<<q.rows.size()<<std::endl;
 }
-int main(int argc,char**) {
+static void checkClassic() {
+    // Two L. Tolstoy works. Discard both test files.
+    Progress p;
+    Entry classic{"Трилогия",{}, {}, {}, "/b/861050/fb2/opds","/b/861050/epub/opds"};
+    char tmp[]="build/classic-XXXXXX";
+    assert(mkdtemp(tmp));
+    for (string format: {".fb2.zip",".epub"}) {
+        string path=download(classic,tmp,p);
+        auto actual=formatOf(path);
+        std::cout<<"Received "<<actual<<std::endl;
+        unlink(path.c_str());
+        assert(actual==format || (actual==".fb2" && format==".fb2.zip"));
+        classic.fb2.clear();
+        classic.epub="/b/861051/epub/opds";
+    }
+    assert(rmdir(tmp)==0);
+}
+int main(int argc,char** argv) {
     initNetwork();
     checkSearch();
     if(argc>1) {
-        try { live(); } catch(const Failure& err) {
+        try {
+            if(string(argv[1])=="--classic") checkClassic();
+            else live();
+        } catch(const Failure& err) {
             std::cerr<<err.what()<<std::endl;
             return 1;
         }
