@@ -19,13 +19,17 @@ size_t receive(char* data, size_t size, size_t count, void* context) {
     size_t n = count*size;
     if (n>r.left || r.progress.cancel) return 0;
     r.left -= n;
-    if (r.file) return fwrite(data,1,n,r.file);
+    if (r.file) {
+        size_t written=fwrite(data,1,n,r.file);
+        r.progress.bytes+=static_cast<unsigned>(written);
+        return written;
+    }
     try { r.body.append(data,n); } catch (...) { return 0; }
     return n;
 }
-int tick(void* ctx, curl_off_t total, curl_off_t now, curl_off_t, curl_off_t) {
+int tick(void* ctx, curl_off_t total, curl_off_t, curl_off_t, curl_off_t) {
     auto& p = *static_cast<Progress*>(ctx);
-    if (total>0) p.percent = int(100.0*now/total);
+    p.total=total>0 && total<=(96<<20)?static_cast<unsigned>(total):0;
     return p.cancel ? 1 : 0;
 }
 }
@@ -41,7 +45,8 @@ string get(const string& path, Progress& p, FILE* file) {
     curl_easy_setopt(h,CURLOPT_USERAGENT,"PocketBook-OPDS/1.0");
     curl_easy_setopt(h,CURLOPT_NOSIGNAL,1L);
     curl_easy_setopt(h,CURLOPT_CONNECTTIMEOUT,15L);
-    curl_easy_setopt(h,CURLOPT_ACCEPT_ENCODING,"");
+    // Keep the advertised size and written bytes comparable for book files.
+    if(!file) curl_easy_setopt(h,CURLOPT_ACCEPT_ENCODING,"");
     curl_easy_setopt(h,CURLOPT_TIMEOUT,file?180L:(path.find("/alphabet")!=string::npos?15L:35L));
     curl_easy_setopt(h,CURLOPT_LOW_SPEED_LIMIT,64L);
     // The catalog may generate an EPUB on demand before sending the first byte.
@@ -64,7 +69,6 @@ string get(const string& path, Progress& p, FILE* file) {
     curl_easy_setopt(h,CURLOPT_XFERINFOFUNCTION,tick);
     curl_easy_setopt(h,CURLOPT_XFERINFODATA,&p);
     curl_easy_setopt(h,CURLOPT_NOPROGRESS,0L);
-    p.percent=-1;
     auto err=curl_easy_perform(h);
     long code=0;
     curl_easy_getinfo(h,CURLINFO_RESPONSE_CODE,&code);

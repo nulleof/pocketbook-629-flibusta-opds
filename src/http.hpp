@@ -8,7 +8,10 @@ namespace opds {
 using std::string;
 struct Progress {
     std::atomic<bool> cancel{false};
-    std::atomic<int> percent{-1};
+    // Downloads are capped at 96 MiB. Keep the counters lock-free on ARMv7.
+    std::atomic<unsigned> bytes{0}, total{0};
+    std::atomic<bool> checking{false};
+    void resetTransfer() {bytes=0;total=0;checking=false;}
 };
 struct Failure : std::runtime_error {
     bool unavailable;

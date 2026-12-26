@@ -105,6 +105,7 @@ string download(const Entry& e,const string& dir,Progress& p,Fetch fetch) {
     const auto stem=base(e,dir);
     for(const string& url:{e.fb2,e.epub}) {
         if(url.empty()) continue;
+        p.resetTransfer();
         Temporary tmp{stem+".part"};
         FILE* file=fopen(tmp.path.c_str(),"wb");
         if(!file) throw Failure("Не удалось создать файл. Проверьте свободное место.");
@@ -115,6 +116,7 @@ string download(const Entry& e,const string& dir,Progress& p,Fetch fetch) {
             throw;
         } catch(...) {fclose(file);throw;}
         if(fclose(file)) throw Failure("Не удалось записать книгу. Проверьте свободное место.");
+        p.checking=true;
         auto ext=formatOf(tmp.path);
         if(p.cancel) throw Failure("Загрузка отменена.");
         if(ext.empty()) continue;

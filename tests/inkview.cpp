@@ -12,8 +12,9 @@ struct Label {string text;int x,y;};
 std::vector<Label> screen;
 iv_handler handler;
 iv_timerproc timer;
-bool opened=false,registered=false,offline=false;
-string phrase;
+bool opened=false,offline=false,disabled=false,stale=true,readerFails=false;
+int panel=0;
+std::atomic<bool> sawBytes{false},sawPercent{false};
 int requests=0;
 void pump() {
     int count=0;
@@ -39,11 +40,17 @@ void tap(string label) {
 
 namespace opds {
 void initNetwork() {}
-string get(const string& path,Progress&,FILE* out) {
+string get(const string& path,Progress& progress,FILE* out) {
     ++requests;
     if(offline) throw Failure("Нет сети");
     if(out) {
         assert(path=="/b/1/fb2/opds");
+        progress.bytes=2048;
+        for(int i=0;i<500 && !sawBytes;++i) usleep(2000);
+        assert(sawBytes);
+        progress.total=4096;
+        for(int i=0;i<500 && !sawPercent;++i) usleep(2000);
+        assert(sawPercent);
         std::ifstream in("build/test.fb2.zip",std::ios::binary);
         string body(std::istreambuf_iterator<char>(in),{});
         assert(fwrite(body.data(),1,body.size(),out)==body.size());
@@ -64,15 +71,30 @@ void InkViewMain(iv_handler cb) {
     unlink(file);
     handler(EVT_INIT,0,0);
     handler(EVT_SHOW,0,0);
-    phrase="Лев Толстой";
+    assert(disabled);
+    panel=80;
+    handler(EVT_FOREGROUND,0,0);
     tap("Найти по автору");
+    for(auto key:{"ё","Стереть","л","е","в","Пробел","т","о","л","с","т","о","й"}) tap(key);
+    assert(screen.back().text=="лев толстой|");
+    tap("Найти");
     tap("Толстой Лев Николаевич");
     tap("Ещё");
     tap("Книга 6");
     tap("Скачать книгу");
-    assert(registered);
+    assert(sawBytes && sawPercent);
     tap("Читать сейчас");
+    assert(!opened);
+    tap("Назад");
+    stale=false;
+    readerFails=true;
+    tap("Читать сейчас");
+    assert(!opened);
+    readerFails=false;
+    tap("Повторить");
     assert(opened);
+    handler(EVT_BACKGROUND,0,0);
+    handler(EVT_FOREGROUND,0,0);
     int before=requests;
     tap("Найти ещё книги");
     tap("Книга 6");
@@ -81,44 +103,68 @@ void InkViewMain(iv_handler cb) {
     tap("Назад");
     tap("Предыдущие");
     tap("Новый поиск");
-    phrase="Война и мир";
+    panel=0;
+    handler(EVT_SHOW,0,0);
     offline=true;
     tap("Найти по названию");
+    for(auto key:{"ABC","e","m","p","i","r","e","Пробел","v","123","1","Стереть"}) tap(key);
+    assert(screen.back().text=="empire v|");
+    tap("Найти");
     offline=false;
     tap("Повторить");
     tap("Книга 1");
     tap("Назад");
+    tap("Назад");
+    tap("Очистить");
+    tap("Назад");
+    tap("Найти по названию");
+    tap("я");
+    tap("Найти");
     tap("Новый поиск");
     handler(EVT_EXIT,0,0);
     unlink(file);
     std::cout<<"ARM UI interaction OK\n";
 }
 void SetOrientation(int) {}
+void SetPanelType(int type){disabled=type==PANEL_DISABLED;}
+int PanelHeight(){return panel;}
+int StringWidth(const char* s){return strlen(s)*15;}
 int ScreenWidth(){return 758;}
 int ScreenHeight(){return 1024;}
 void ClearScreen(){screen.clear();}
 void CloseApp(){}
 void FullUpdate(){}
-void PartialUpdateBW(int,int,int,int){}
-void FillArea(int,int,int,int,int){}
-void DrawRect(int,int,int,int,int){}
-void ClearTimer(iv_timerproc){timer=nullptr;}
+void bounds(int x,int y,int w,int h) {
+    assert(disabled && x>=0 && y>=0 && w>0 && h>0 && x+w<=758 && y+h<=1024-panel);
+}
+void PartialUpdateBW(int x,int y,int w,int h){bounds(x,y,w,h);}
+void FillArea(int x,int y,int w,int h,int){bounds(x,y,w,h);}
+void DrawRect(int x,int y,int w,int h,int){bounds(x,y,w,h);}
+void ClearTimer(iv_timerproc cb){if(timer==cb) timer=nullptr;}
 void SetHardTimer(const char*,iv_timerproc proc,int){timer=proc;}
 char* iv_get_default_font(FONT_TYPE){return nullptr;}
 ifont* OpenFont(const char*,int,int){return nullptr;}
 void CloseFont(ifont*){}
 void SetFont(const ifont*,int){}
 char* DrawTextRect(int x,int y,int w,int h,const char* s,int) {
-    assert(x>=0 && y>=0 && w>0 && h>0 && x+w<=758 && y+h<=1024);
+    bounds(x,y,w,h);
+    if(string(s)=="Получено 2 КБ") sawBytes=true;
+    if(string(s)=="50 %") sawPercent=true;
     screen.push_back({s,x+w/2,y+h/2});
     return nullptr;
 }
 int QueryNetwork(){return NET_CONNECTED;}
 int NetConnect(const char*){return 0;}
-void BookReady(const char* file){registered=access(file,F_OK)==0;}
-int OpenBook(const char* file,const char*,int){opened=access(file,F_OK)==0;return 0;}
-void OpenKeyboard(const char*,char* buf,int cap,int,iv_keyboardhandler cb) {
-    assert(phrase.size()<size_t(cap));
-    strcpy(buf,phrase.c_str());
-    cb(buf);
+int GetCurrentTask(){return 5;}
+int FindTaskByBook(const char*,int* task,int*) {
+    if(stale) *task=5;
+    return stale?1:0;
+}
+int OpenBook(const char* file,const char* params,int){
+    assert(params && string(params)=="r");
+    if(readerFails) return -1;
+    opened=access(file,F_OK)==0;
+    handler(EVT_BACKGROUND,0,0);
+    handler(EVT_FOREGROUND,0,0);
+    return 0;
 }

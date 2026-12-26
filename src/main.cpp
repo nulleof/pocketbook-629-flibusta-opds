@@ -1,5 +1,6 @@
 #include "catalog.hpp"
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <spawn.h>
@@ -17,7 +18,7 @@ const string library="build/ui-books";
 #else
 const string library="/mnt/ext1/Books";
 #endif
-enum class View { Home, List, Details, Saved };
+enum class View { Home, Input, List, Details, Saved };
 enum class Task { Search, More, Download };
 struct List {
     Search query;
@@ -34,7 +35,10 @@ vector<List> history;
 std::map<int,ifont*> fonts;
 Entry book;
 string saved;
-char input[512]{};
+string input;
+enum class Layout { Russian, Latin, Symbols };
+Layout layout=Layout::Russian;
+bool visible=true;
 bool byAuthor=false;
 int width,height,margin,bar,rows;
 size_t offset=0;
@@ -52,11 +56,14 @@ struct Job {
 } job;
 string errorText;
 Action retry;
-int shown=-1;
+using Clock=std::chrono::steady_clock;
+Clock::time_point started;
+int lastSecond=-1, lastStep=-1;
 
 void draw();
-void showProgress(int pct);
+void showProgress(bool full);
 void back();
+void readBook();
 void poll();
 void start(Task task,Search query={});
 void home() {
@@ -66,18 +73,16 @@ void home() {
     view=View::Home;
     draw();
 }
-void keyboard(bool author,bool reset) {
+void keyboard(bool author) {
     byAuthor=author;
-    if(reset) input[0]=0;
-    OpenKeyboard(author?"Имя или фамилия":"Название книги",input,120,KBD_NORMAL,[](char* text) {
-        if(!text || !*text) {draw();return;}
-        try {start(Task::Search,Search::start(text,byAuthor));}
-        catch(const Failure& e) {errorText=e.what();retry=[](){keyboard(byAuthor,false);};draw();}
-    });
+    layout=Layout::Russian;
+    input.clear();
+    view=View::Input;
+    draw();
 }
-void refreshLibrary(const string& path) {
-    BookReady(path.c_str());
-    // On some firmwares BookReady alone does not refresh the bookshelf.
+void refreshLibrary() {
+    // BookReady and BookPreparing claim the book for the calling task.
+    // Only the system reader should own it. Ask the normal scanner to index it.
     static pid_t scanner=0;
     if(scanner>0 && waitpid(scanner,nullptr,WNOHANG)==0) return;
     for(const char* app:{"/ebrmain/bin/scanner.app","/ebrmain/cramfs/bin/scanner.app"}) {
@@ -104,9 +109,10 @@ void start(Task task,Search query) {
     job.active=true;
     job.done=false;
     job.progress.cancel=false;
-    job.progress.percent=-1;
+    job.progress.resetTransfer();
     job.waits=0;
-    shown=-1;
+    started=Clock::now();
+    lastSecond=lastStep=-1;
     draw();
     if(!(QueryNetwork() & NET_CONNECTED)) NetConnect(nullptr);
     SetHardTimer("bookfinder",poll,100);
@@ -124,11 +130,7 @@ void poll() {
         }
     }
     if(!job.done) {
-        int pct=job.progress.percent;
-        if(job.task==Task::Download && pct>=0 && pct/10!=shown) {
-            shown=pct/10;
-            showProgress(std::min(shown*10,100));
-        }
+        if(visible && job.task==Task::Download) showProgress(false);
         SetHardTimer("bookfinder",poll,220);
         return;
     }
@@ -140,7 +142,7 @@ void poll() {
         retry=[](){start(job.task,std::move(job.query));};
     } else if(job.task==Task::Download) {
         saved=job.path;
-        refreshLibrary(saved);
+        refreshLibrary();
         view=View::Saved;
     } else {
         if(job.task==Task::More) {
@@ -162,12 +164,13 @@ void poll() {
     draw();
 }
 void back() {
-    if(job.active) {job.progress.cancel=true;return;}
+    if(job.active) {job.progress.cancel=true;draw();return;}
     if(!errorText.empty()) {errorText.clear();retry={};}
     else if(view==View::Home) {CloseApp();return;}
+    else if(view==View::Input) view=View::Home;
     else if(view==View::List) {
         history.pop_back();
-        if(history.empty()) view=View::Home;
+        if(history.empty()) view=View::Input;
     } else view=View::List;
     draw();
 }
@@ -187,10 +190,41 @@ void text(int x,int y,int w,int h,const string& s,int px,bool bold=false,
 void center(int y,int h,const string& s,int px,bool bold=false) {
     text(margin,y,width-2*margin,h,s,px,bold,ALIGN_CENTER|VALIGN_MIDDLE|DOTS);
 }
-void showProgress(int pct) {
-    FillArea(margin,height/2,width-2*margin,bar,WHITE);
-    center(height/2,bar,std::to_string(pct)+" %",34);
-    PartialUpdateBW(margin,height/2,width-2*margin,bar);
+string sizeText(unsigned n) {
+    if(n<1024) return std::to_string(n)+" Б";
+    if(n<1024*1024) return std::to_string(n/1024)+" КБ";
+    unsigned tenths=n*10u/(1024*1024);
+    return std::to_string(tenths/10)+","+std::to_string(tenths%10)+" МБ";
+}
+void showProgress(bool full) {
+    auto& p=job.progress;
+    int seconds=std::chrono::duration_cast<std::chrono::seconds>(Clock::now()-started).count();
+    unsigned bytes=p.bytes, total=p.total;
+    int pct=total?std::min(100,int(100.0*bytes/total)):0;
+    int step=p.cancel?23:p.checking?22:!bytes?-1:total?pct/5:21;
+    if(!full && seconds==lastSecond && step==lastStep) return;
+    lastSecond=seconds;
+    lastStep=step;
+    int y=height*38/100,w=width-2*margin,h=unit(42);
+    FillArea(margin,y,w,bar*2+h,WHITE);
+    string label;
+    if(p.cancel) label="Отменяем…";
+    else if(p.checking) label="Проверяем файл…";
+    else if(!bytes) label=job.worker.joinable()?"Ждём ответ каталога…":"Подключаемся…";
+    else label=total?std::to_string(pct)+" %":"Получено "+sizeText(bytes);
+    center(y,bar,label,36,true);
+    for(int i=0;i<unit(3);i++) DrawRect(margin+i,y+bar+i,w-2*i,h-2*i,BLACK);
+    int inset=unit(7),inner=w-2*inset;
+    if(total || p.checking) {
+        int filled=p.checking?inner:inner*pct/100;
+        if(filled) FillArea(margin+inset,y+bar+inset,filled,h-2*inset,BLACK);
+    } else {
+        int left=std::abs((seconds%12)-6)*(inner-inner/4)/6;
+        FillArea(margin+inset+left,y+bar+inset,inner/4,h-2*inset,BLACK);
+    }
+    string elapsed=std::to_string(seconds)+" с";
+    center(y+bar+h,bar,total?sizeText(bytes)+" из "+sizeText(total)+"   ·   "+elapsed:elapsed,29);
+    if(!full) PartialUpdateBW(margin,y,w,bar*2+h);
 }
 void button(int x,int y,int w,int h,const string& s,Action action,bool primary=false,int px=32) {
     if(primary) FillArea(x,y,w,h,BLACK);
@@ -201,9 +235,79 @@ void button(int x,int y,int w,int h,const string& s,Action action,bool primary=f
 void wide(int y,const string& label,Action cb,bool primary=false) {
     button(margin,y,width-2*margin,bar,label,cb,primary,36);
 }
-void header(const string& title) {
-    button(margin,margin,unit(168),bar,"Назад",back);
-    text(margin+unit(195),margin,width-2*margin-unit(195),bar,title,36,true,ALIGN_RIGHT|VALIGN_MIDDLE|DOTS);
+void footer(const string& label,Action action,bool primary=true) {
+    int y=height-margin-bar, left=unit(202);
+    button(margin,y,left,bar,"Назад",back);
+    if(action) button(2*margin+left,y,width-3*margin-left,bar,label,action,primary);
+}
+void drawField(bool partial) {
+    int y=margin+bar+unit(12), w=width-2*margin;
+    FillArea(margin,y,w,bar,WHITE);
+    for(int i=0;i<unit(3);i++) DrawRect(margin+i,y+i,w-2*i,bar-2*i,BLACK);
+    setFont(35);
+    string tail=input+"|";
+    while(tail.size()>1 && StringWidth(tail.c_str())>w-unit(40)) {
+        size_t next=1;
+        while(next<tail.size() && (tail[next]&0xc0)==0x80) ++next;
+        tail.erase(0,next);
+    }
+    text(margin+unit(18),y,w-unit(36),bar,tail,35);
+    if(partial) PartialUpdateBW(margin,y,w,bar);
+}
+void typeKey(string key) {
+    if(key=="Стереть") {
+        if(input.empty()) return;
+        size_t last=input.size()-1;
+        while(last && (input[last]&0xc0)==0x80) --last;
+        input.resize(last);
+    } else if(key=="Очистить") input.clear();
+    else if(input.size()+key.size()<=240) input+=key;
+    drawField(true);
+}
+void submit() {
+    try {start(Task::Search,Search::start(input,byAuthor));}
+    catch(const Failure& e) {errorText=e.what();retry={};draw();}
+}
+void drawInput() {
+    int w=width-2*margin;
+    text(margin,margin,w-unit(192),bar,byAuthor?"Имя или фамилия":"Название книги",35,true);
+    button(width-margin-unit(185),margin,unit(185),bar,"Очистить",[](){typeKey("Очистить");},false,27);
+    drawField(false);
+    // Reserve fixed, disjoint rows for the query, keys and actions on E Ink.
+    const vector<vector<string>> letters={
+        {"йцукенгшщзх","фывапролджэ","ячсмитьбюъё"},
+        {"qwertyuiop","asdfghjkl","zxcvbnm"},
+        {"1234567890","-.,:;!?()","'\"/+=&№"}
+    };
+    const auto& lines=letters[static_cast<int>(layout)];
+    int y=margin+2*bar+unit(42);
+    int pitch=(height-margin-bar-unit(24)-y)/4;
+    int gap=unit(6);
+    for(const string& line:lines) {
+        vector<string> keys;
+        for(size_t i=0;i<line.size();) {
+            size_t end=i+1;
+            while(end<line.size() && (line[end]&0xc0)==0x80) ++end;
+            keys.push_back(line.substr(i,end-i));
+            i=end;
+        }
+        int keyW=std::min(unit(85),(width-unit(16))/int(keys.size()));
+        int x=(width-int(keys.size())*keyW+gap)/2;
+        for(auto key:keys) {
+            button(x,y,keyW-gap,pitch-gap,key,[key](){typeKey(key);},false,37);
+            x+=keyW;
+        }
+        y+=pitch;
+    }
+    int small=unit(119),del=unit(168);
+    auto switchTo=[](Layout next){return [next](){layout=next;draw();};};
+    bool ru=layout==Layout::Russian;
+    button(margin,y,small,pitch-gap,ru?"ABC":"АБВ",switchTo(ru?Layout::Latin:Layout::Russian),false,28);
+    button(margin+small+gap,y,small,pitch-gap,layout==Layout::Symbols?"ABC":"123",
+           switchTo(layout==Layout::Symbols?Layout::Latin:Layout::Symbols),false,28);
+    button(margin+2*(small+gap),y,w-2*small-3*gap-del,pitch-gap,"Пробел",[](){typeKey(" ");},false,29);
+    button(width-margin-del,y,del,pitch-gap,"Стереть",[](){typeKey("Стереть");},false,28);
+    footer("Найти",submit);
 }
 void openRow(size_t i) {
     const auto& q=history.back().query;
@@ -221,7 +325,7 @@ void openRow(size_t i) {
 void drawList() {
     auto& list=history.back();
     auto& q=list.query;
-    header(q.authors?"Авторы":"Книги");
+    center(margin,bar,q.authors?"Авторы":"Книги",37,true);
     int y=margin+bar+unit(12);
     int bodyEnd=height-margin-2*bar-unit(28);
     text(margin,y,width-2*margin,unit(68),q.label,34,true);
@@ -265,14 +369,39 @@ void drawList() {
     y=height-margin-2*bar-unit(14);
     if(prevPage) button(margin,y,w,bar,"Предыдущие",prevPage,false,28);
     if(nextPage) button(2*margin+w,y,w,bar,"Ещё",nextPage);
-    wide(height-margin-bar,"Новый поиск",home);
+    footer("Новый поиск",home,false);
+}
+void openFailed() {
+    errorText="Читалка не открылась. Книга сохранена в папке Books. Её можно открыть из библиотеки.";
+    retry=readBook;
+    draw();
 }
 void readBook() {
-    if(!saved.empty()) OpenBook(saved.c_str(),nullptr,0);
+    errorText.clear();
+    retry={};
+    ClearTimer(openFailed);
+    if(saved.empty() || access(saved.c_str(),R_OK)) {
+        saved.clear();
+        view=View::Details;
+        errorText="Файл книги не найден. Скачайте его ещё раз.";
+        retry=[](){start(Task::Download);};
+        draw();
+        return;
+    }
+    int task=-1,subtask=-1;
+    FindTaskByBook(saved.c_str(),&task,&subtask);
+    if(task>=0 && task==GetCurrentTask()) {
+        errorText="Перезагрузите PocketBook, чтобы закрыть старое приложение. Затем откройте книгу в библиотеке.";
+        retry={};
+        draw();
+        return;
+    }
+    // Cancel this hint when the reader takes focus or the user navigates away.
+    SetHardTimer("bookfinder-open",openFailed,8000);
+    if(OpenBook(saved.c_str(),"r",0)<0) openFailed();
 }
 void drawDetails() {
-    header("О книге");
-    int y=margin+bar+unit(20);
+    int y=margin;
     const int w=width-2*margin;
     text(margin,y,w,unit(145),book.title,38,true);
     y+=unit(148);
@@ -294,53 +423,76 @@ void drawDetails() {
     }
     if(prevPage) button(margin,bottom+6,(w-margin)/2,bar,"Ранее",prevPage);
     if(nextPage) button(margin+(w+margin)/2,bottom+6,(w-margin)/2,bar,"Читать ещё",nextPage);
-    if(!saved.empty()) wide(height-margin-bar,"Читать сейчас",readBook,true);
-    else if(book.fb2.empty() && book.epub.empty()) center(height-margin-bar,bar,"Нет версии FB2 или EPUB",30);
-    else wide(height-margin-bar,"Скачать книгу",[](){start(Task::Download);},true);
+    if(!saved.empty()) footer("Читать сейчас",readBook);
+    else if(book.fb2.empty() && book.epub.empty()) {
+        footer("",{});
+        text(margin+unit(230),height-margin-bar,w-unit(230),bar,"Нет версии FB2 или EPUB",26);
+    } else footer("Скачать книгу",[](){start(Task::Download);});
 }
 void draw() {
+    if(!visible) return;
+    ClearTimer(openFailed);
     targets.clear();
     prevPage={};nextPage={};
     ClearScreen();
     if(job.active) {
         bool loading=job.task==Task::Download;
-        center(height*32/100,bar,loading?"Скачиваем книгу…":"Идёт поиск…",39,true);
-        if(loading && shown>=0) center(height/2,bar,std::to_string(shown*10)+" %",34);
+        center(height*(loading?10:32)/100,bar,loading?"Скачиваем книгу":"Идёт поиск…",39,true);
+        if(loading) {
+            center(height/5,height/7,book.title,32);
+            showProgress(true);
+        }
         wide(height-margin-bar,"Отмена",back);
     } else if(!errorText.empty()) {
         center(height/5,height/3,errorText,33);
-        wide(height-2*bar-2*margin,"Повторить",retry,true);
-        wide(height-bar-margin,"Назад",back);
+        footer("Повторить",retry);
     } else if(view==View::Home) {
         center(height/9,unit(105),"Флибуста",64,true);
         center(height/9+unit(107),unit(66),"Поиск книг",34);
         int h=unit(145);
-        button(margin,height*38/100,width-2*margin,h,"Найти по автору",[](){keyboard(true,true);},true,40);
-        button(margin,height*38/100+h+margin,width-2*margin,h,"Найти по названию",[](){keyboard(false,true);},false,40);
+        button(margin,height*36/100,width-2*margin,h,"Найти по автору",[](){keyboard(true);},true,40);
+        button(margin,height*36/100+h+margin,width-2*margin,h,"Найти по названию",[](){keyboard(false);},false,40);
         wide(height-margin-bar,"Выйти",back);
-    } else if(view==View::List) drawList();
+    } else if(view==View::Input) drawInput();
+    else if(view==View::List) drawList();
     else if(view==View::Details) drawDetails();
     else {
         center(height/7,bar,"Книга скачана",46,true);
         center(height/4,height/5,book.title,36,true);
         center(height*45/100,bar,book.subtitle,29);
-        wide(height-3*bar-2*margin,"Читать сейчас",readBook,true);
-        wide(height-2*bar-margin,"Найти ещё книги",back);
+        wide(height-2*bar-2*margin,"Читать сейчас",readBook,true);
+        wide(height-bar-margin,"Найти ещё книги",back);
     }
     FullUpdate();
 }
+void measure() {
+    width=ScreenWidth();
+    height=ScreenHeight();
+    int panel=PanelHeight();
+    if(panel>0 && panel<=height/4) height-=panel;
+    margin=unit(32);
+    bar=unit(90);
+}
 int event(int type,int a,int b) {
     if(type==EVT_INIT) {
+        SetPanelType(PANEL_DISABLED);
         SetOrientation(0);
-        width=ScreenWidth();height=ScreenHeight();
-        margin=unit(32);bar=unit(90);
-    } else if(type==EVT_SHOW) draw();
+        measure();
+    } else if(type==EVT_SHOW || type==EVT_FOREGROUND) {
+        visible=true;
+        SetPanelType(PANEL_DISABLED);
+        measure();
+        draw();
+    } else if(type==EVT_HIDE || type==EVT_BACKGROUND) {
+        visible=false;
+        ClearTimer(openFailed);
+    }
     else if(type==EVT_POINTERUP) {
         for(auto& t:targets) {
             if(a>=t.x && b>=t.y && a<t.x+t.w && b<t.y+t.h) {
                 Action action=t.action;
                 action();
-                break;
+                return 1;
             }
         }
     } else if(type==EVT_KEYPRESS) {
@@ -348,14 +500,15 @@ int event(int type,int a,int b) {
         if(a==IV_KEY_BACK) doKey=back;
         else if(a==IV_KEY_PREV || a==IV_KEY_LEFT || a==IV_KEY_PREV2) doKey=prevPage;
         else if(a==IV_KEY_NEXT || a==IV_KEY_RIGHT || a==IV_KEY_NEXT2) doKey=nextPage;
-        if(doKey) doKey();
+        if(doKey) {doKey();return 1;}
     } else if(type==EVT_EXIT) {
+        ClearTimer(openFailed);
         ClearTimer(poll);
         job.progress.cancel=true;
         if(job.worker.joinable()) job.worker.join();
         for(auto& f:fonts) if(f.second) CloseFont(f.second);
-    }
-    return 0;
+    } else return 0;
+    return 1;
 }
 }
 int main() {
